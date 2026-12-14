@@ -1026,6 +1026,21 @@ setTimeout(loadBookingsFromFirebase, 500);
 // Slots
 document.querySelectorAll('input[name="stype"]').forEach(r=>r.addEventListener('change',()=>{if(document.getElementById('pDate').value)loadSlots();}));
 
+// Normalize any stored date (ISO "2026-12-14" or long "Monday, December 14, 2026") to local ISO
+function normDate(v){
+  if(!v) return '';
+  const str=String(v);
+  if(/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0,10);
+  const d=new Date(str.replace(/^[A-Za-z]+,\s*/,'')+' 12:00:00');
+  if(isNaN(d)) return '';
+  const p2=n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate());
+}
+function todayIso(){
+  const d=new Date(), p2=n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate());
+}
+
 function loadSlots(){
   try{
   const dv=document.getElementById('pDate').value;
@@ -1043,14 +1058,17 @@ function loadSlots(){
   if(!window.firebaseReady){
     console.log('Firebase not ready yet, showing slots without booking data');
   }
-  const today = new Date(); today.setHours(0,0,0,0);
+  const todayStrIso=todayIso();
   const bookedMap={};
   const blockedNext=new Set();
   bookings.forEach(b=>{
+    // dateStr may be ISO or long format; compare as ISO. Bookings with no usable date can't be
+    // placed on a specific day, so they must not block every future week.
+    const bIso=normDate(b.dateStr);
+    if(!bIso) return;
     // Skip past bookings — they should never block future slots
-    if(b.dateStr && new Date(b.dateStr+'T12:00:00') < today) return;
-    // Match by exact date (dateStr) OR by day-of-week if no dateStr stored
-    const bDateMatch = b.dateStr ? b.dateStr===dv : b.day===dayName;
+    if(bIso < todayStrIso) return;
+    const bDateMatch = bIso===dv;
     if(bDateMatch&&b.status!=='declined'){
       bookedMap[b.time]=(bookedMap[b.time]||0)+(b.players||1);
       // Block next slot if 2+ players OR batting+fielding (1 hour session)
@@ -1157,7 +1175,7 @@ async function submitBooking(){
   await saveBookingToFirebase(b);
 
   // Notify coach of new booking
-  emailjs.send('service_idve8mt', 'template_egww4eo', {
+  fetch('/api/send-email', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
     to_email: 'caciquestrainingllc@gmail.com',
     contact_name: 'Coach Alejandro',
     player_name: b.name,
@@ -1170,11 +1188,11 @@ async function submitBooking(){
     status_color: '#1B4D2E',
     status_message: '🆕 New Booking Request — Action Required',
     email_body: `A new booking request has been submitted. Please log in to your coach panel to review and confirm or decline.\n\nPlayer: ${b.name}, Age ${b.age}\nLevel: ${b.level} · ${b.positions}\nContact: ${b.contact} · ${b.phone}\nDate: ${b.dateStr}\nPayment: ${b.payment}\n${b.notes ? 'Notes: ' + b.notes : ''}${generatedCode ? '\n\n📦 4-Session Pack Code generated: ' + generatedCode : ''}`,
-  }).catch(err => console.error('Coach notification error:', err));
+  })}).catch(err => console.error('Coach notification error:', err));
 
   // Send package code to parent via email
   if (generatedCode) {
-    emailjs.send('service_idve8mt', 'template_egww4eo', {
+    fetch('/api/send-email', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       to_email: b.email,
       contact_name: b.contact,
       player_name: b.name,
@@ -1184,7 +1202,7 @@ async function submitBooking(){
       status_color: '#1B4D2E',
       status_message: 'Your 4-Session Pack Code',
       email_body: `Hi ${b.contact},\n\nThank you for purchasing a 4-Session Pack for ${b.name}!\n\nYour package code is:\n\n  ${generatedCode}\n\nYou have 4 sessions to use within 30 days. To book each session, go to caciquestraining.netlify.app, fill out the booking form, and enter this code in the "Do you have a session package code?" field.\n\nQuestions? Call or text (813) 998-7941\n\nCoach Alejandro — Caciques Training ⚾`,
-    }).catch(err => console.error('Package email error:', err));
+    })}).catch(err => console.error('Package email error:', err));
   }
 
   document.getElementById('successDetail').innerHTML=`<strong>Session:</strong> ${stype}<br><strong>Player:</strong> ${b.name}, Age ${b.age}<br><strong>Level:</strong> ${level} · ${b.positions}<br><strong>Date:</strong> ${dateStr}<br><strong>Time:</strong> ${slotEl.value}<br><strong>Payment:</strong> ${pay}<br><strong>Contact:</strong> ${b.phone}${generatedCode ? '<br><br>📦 <strong>Your Package Code:</strong> ' + generatedCode + '<br><small style="color:var(--gray)">Check your email for instructions on how to use it</small>' : ''}`;
@@ -1313,11 +1331,11 @@ function addSlot(){
 function removeSlot(day,idx){if(!confirm('Remove this slot?'))return;schedule[day].splice(idx,1);renderSchedule();}
 
 // Bookings
-function archiveB(fid){
+async function archiveB(fid){
   const b=bookings.find(x=>x.firebaseId===fid);
   if(!b)return;
   b.archived=true;
-  updateBookingInFirebase(b);
+  await updateBookingInFirebase(b);
   renderBookings();
   showToast('📁 Session archived');
 }
@@ -1333,21 +1351,29 @@ function deleteB(fid){
   renderBookings();
   showToast('🗑 Booking deleted');
 }
-function unarchiveB(fid){
+async function unarchiveB(fid){
   const b=bookings.find(x=>x.firebaseId===fid);
   if(!b)return;
   b.archived=false;
-  updateBookingInFirebase(b);
+  await updateBookingInFirebase(b);
   renderBookings();
   showToast('↩ Session restored');
 }
 function togglePastSessions(){const p=document.getElementById('pastSessionsPanel');if(p)p.style.display=p.style.display==='none'?'block':'none';}
+function toggleFolder(fid){
+  const el=document.getElementById(fid);
+  const icon=document.getElementById(fid+'_icon');
+  if(!el)return;
+  const open=el.style.display==='none'||el.style.display==='';
+  el.style.display=open?'flex':'none';
+  if(icon)icon.textContent=open?'📂':'📁';
+}
 function setFilter(f,btn){currentFilter=f;document.querySelectorAll('.filter-btn').forEach(b=>b.classList.remove('active'));btn.classList.add('active');renderBookings();}
 function renderBookings(){
   renderWeeklySummary();
   const todayStr=new Date().toISOString().split('T')[0];
   // Past = has old dateStr, OR confirmed/declined with no dateStr (legacy bookings without date)
-  const isPast=b=>b.archived || (b.status!=='pending' && (b.dateStr ? b.dateStr < todayStr : true));
+  const isPast=b=>b.archived || (b.status!=='pending' && (b.dateStr ? (normDate(b.dateStr)||'0000') < todayStr : true));
   let allList=bookings;
   if(currentFilter==='pending')allList=bookings.filter(b=>b.status==='pending');
   else if(currentFilter==='confirmed')allList=bookings.filter(b=>b.status==='confirmed');
@@ -1386,7 +1412,7 @@ function renderBookings(){
   };
   let html = list.length ? list.map(renderCard).join('') : '<div class="empty">No upcoming bookings.</div>';
   document.getElementById('bookingsList').innerHTML=html;
-  // Render past sessions in separate panel
+  // Render past sessions grouped by athlete name
   const pastBtn=document.getElementById('pastBtn');
   if(pastBtn) pastBtn.textContent=`📁 Past Sessions (${pastList.length})`;
   const renderPastCard=b=>{
@@ -1395,7 +1421,43 @@ function renderBookings(){
     return base.replace('</div></div>',`${unarchiveBtn}</div></div>`);
   };
   const pastEl=document.getElementById('pastSessionsList');
-  if(pastEl) pastEl.innerHTML=pastList.length?`<div style="opacity:.8;">${pastList.map(renderPastCard).join('')}</div>`:'<div class="empty">No past sessions.</div>';
+  if(pastEl){
+    if(!pastList.length){
+      pastEl.innerHTML='<div class="empty">No past sessions.</div>';
+    } else {
+      // Group by athlete name
+      const groups={};
+      pastList.forEach(b=>{
+        const key=b.name||'Sin nombre';
+        if(!groups[key]) groups[key]=[];
+        groups[key].push(b);
+      });
+      // Sort each group by date descending
+      Object.values(groups).forEach(arr=>arr.sort((a,b2)=>new Date(b2.dateStr||0)-new Date(a.dateStr||0)));
+      // Sort athlete names alphabetically
+      const sortedNames=Object.keys(groups).sort((a,b2)=>a.localeCompare(b2));
+      const folderId=name=>'folder_'+name.replace(/\s+/g,'_').replace(/[^a-zA-Z0-9_]/g,'');
+      let html='<div style="display:flex;flex-direction:column;gap:8px;">';
+      sortedNames.forEach(name=>{
+        const sessions=groups[name];
+        const fid=folderId(name);
+        html+=`<div style="border:1px solid rgba(245,166,35,0.25);border-radius:6px;overflow:hidden;">
+          <div onclick="toggleFolder('${fid}')" style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:rgba(245,166,35,0.08);cursor:pointer;user-select:none;">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span id="${fid}_icon" style="font-size:1rem;">📁</span>
+              <span style="font-weight:700;color:var(--gold);font-size:.95rem;">${name}</span>
+            </div>
+            <span style="font-size:.8rem;color:rgba(255,255,255,.5);">${sessions.length} session${sessions.length!==1?'s':''}</span>
+          </div>
+          <div id="${fid}" style="display:none;padding:10px;flex-direction:column;gap:8px;opacity:.85;">
+            ${sessions.map(b=>renderPastCard(b)).join('')}
+          </div>
+        </div>`;
+      });
+      html+='</div>';
+      pastEl.innerHTML=html;
+    }
+  }
 }
 function useSession(fid) {
   const b = bookings.find(x => x.firebaseId === fid);
@@ -1407,7 +1469,7 @@ function useSession(fid) {
   sessionPacks[id].remaining--;
   if (sessionPacks[id].remaining === 0 && b) {
     // Notify parent pack is exhausted
-    emailjs.send('service_idve8mt', 'template_egww4eo', {
+    fetch('/api/send-email', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       to_email: b.email,
       contact_name: b.contact,
       player_name: b.name,
@@ -1417,7 +1479,7 @@ function useSession(fid) {
       status_color: '#F5A623',
       status_message: `All 4 sessions used! Your pack for ${b.name} is now complete. Book a new pack to continue training.`,
       email_body: `Your 4-Session Pack for ${b.name} has been fully used. Visit caciquestraining.netlify.app to book a new pack and keep the momentum going!`,
-    }).catch(e => console.error(e));
+    })}).catch(e => console.error(e));
     alert(`All 4 sessions used! Email sent to ${b.contact} to renew.`);
   }
   renderBookings();
@@ -1532,12 +1594,12 @@ async function confirmB(fid){
   showToast('✅ Booking confirmed'+(b.email?' — email sent to '+b.email:''));
 }
 
-function declineB(fid){
+async function declineB(fid){
   if(!confirm('Decline/cancel this booking?'))return;
   const b=bookings.find(x=>x.firebaseId===fid);
   if(b){
     b.status='declined';
-    updateBookingInFirebase(b);
+    await updateBookingInFirebase(b);
     sendEmail(b, 'declined');
     saveToSheets(b, 'declined');
     renderBookings();
@@ -1713,14 +1775,14 @@ async function confirmReschedule() {
   const oldDateStr = b.dateStr || (b.day + ' @ ' + b.time);
   b.day = newDay; b.time = newTime; b.dateStr = newDateStr;
   updateBookingInFirebase(b);
-  emailjs.send('service_idve8mt', 'template_egww4eo', {
+  fetch('/api/send-email', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
     to_email: b.email, contact_name: b.contact, player_name: b.name,
     session_type: b.type, day: newDay, time: newTime,
     amount: '$' + (PRICES[b.type] || 60), payment: b.payment,
     status: '📅 RESCHEDULED', status_color: '#e67e22',
     status_message: '📅 Your session has been rescheduled',
     email_body: `Hi ${b.contact},\n\nYour session for ${b.name} has been rescheduled.\n\nOriginal: ${oldDateStr}\nNew date: ${newDateStr} at ${newTime}\n${note ? '\nMessage from Coach: ' + note : ''}\n\nQuestions? Call or text (813) 998-7941\n\nCoach Alejandro — Caciques Training ⚾`,
-  }).catch(err => console.error('Reschedule email error:', err));
+  })}).catch(err => console.error('Reschedule email error:', err));
   closeReschedule();
   renderBookings(); renderSchedule();
   showToast('📅 Session rescheduled — email sent to ' + (b.contact || b.name));
